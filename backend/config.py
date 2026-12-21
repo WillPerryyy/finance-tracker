@@ -62,15 +62,12 @@ class Settings(BaseSettings):
         return get_data_dir() / "exchange_rates.json"
 
     @property
-    def market_cache_path(self) -> Path:
-        return get_data_dir() / "market_cache.json"
+    def snapshots_path(self) -> Path:
+        return get_data_dir() / "forecast_snapshots.json"
 
     @property
     def settings_path(self) -> Path:
         return get_data_dir() / "settings.json"
-
-    def account_path(self, account: str) -> Path:
-        return get_data_dir() / f"assets_{account}.json"
 
 
 settings = Settings()

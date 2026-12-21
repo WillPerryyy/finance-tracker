@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import Modal from './shared/Modal';
 import { Icon } from './ui';
 import { daysSince, longDate, todayIso } from '../lib/format';
+import { getUpdates } from '../api/client';
 
 /* ─── Toasts with undo ──────────────────────────────────────────────────── */
 
@@ -196,6 +197,26 @@ export function ReminderBanner({ reminder, accounts }: { reminder?: ReminderSett
       </p>
       <button className="btn btn-sm btn-primary" onClick={() => navigate('/accounts')}>Update balances</button>
       <button className="btn btn-sm btn-ghost" onClick={() => { try { localStorage.setItem(key, '1'); } catch { /* ignore */ } setDismissed(true); }}>Not now</button>
+    </div>
+  );
+}
+
+/* ─── New version notice ────────────────────────────────────────────────── */
+
+export function UpdateBanner() {
+  const [update, setUpdate] = useState<any>(null);
+  useEffect(() => { getUpdates().then(setUpdate).catch(() => {}); }, []);
+  const key = `update-dismissed:${update?.latest}`;
+  const [dismissed, setDismissed] = useState<string | null>(null);
+
+  if (!update?.available || dismissed === key) return null;
+  try { if (localStorage.getItem(key) === '1') return null; } catch { /* storage unavailable */ }
+  return (
+    <div className="callout callout-info mb-6 flex flex-wrap items-center gap-3">
+      <Icon name="download" size={16} />
+      <p className="flex-1">Version {update.latest} is available. You have {update.current}. Your data stays where it is when you update.</p>
+      <a className="btn btn-sm btn-primary" href={update.url} target="_blank" rel="noreferrer">Get the update</a>
+      <button className="btn btn-sm btn-ghost" onClick={() => { try { localStorage.setItem(key, '1'); } catch { /* ignore */ } setDismissed(key); }}>Not now</button>
     </div>
   );
 }

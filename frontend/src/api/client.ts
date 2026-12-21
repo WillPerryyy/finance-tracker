@@ -1,7 +1,6 @@
-// In Electron, there is no Vite proxy, so we use the absolute backend URL.
-// In browser dev mode, '/api' is proxied by Vite to http://127.0.0.1:8200.
-const isElectron = typeof window !== 'undefined' && 'electronAPI' in window;
-const BASE = isElectron ? 'http://127.0.0.1:8200/api' : '/api';
+// Always relative: the desktop app serves this page from the backend itself, and in development
+// Vite proxies /api. The backend refuses requests from any other origin.
+const BASE = '/api';
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
@@ -25,31 +24,6 @@ export const deleteAccount = (id: string) =>
   request<any>(`/accounts/${id}`, { method: 'DELETE' });
 export const getAccountTypes = () => request<Record<string, string>>('/accounts/types');
 
-// Assets (legacy — kept for reference, not used in UI)
-export const getAccount = (account: string) => request<any>(`/assets/${account}`);
-export const getOpenPositions = (account: string) => request<any[]>(`/assets/${account}/positions/open`);
-export const getPositions = (account: string, status?: string) =>
-  request<any[]>(`/assets/${account}/positions${status ? `?status=${status}` : ''}`);
-export const createPosition = (account: string, data: any) =>
-  request<any>(`/assets/${account}/positions`, { method: 'POST', body: JSON.stringify(data) });
-export const updatePosition = (account: string, id: string, data: any) =>
-  request<any>(`/assets/${account}/positions/${id}`, { method: 'PUT', body: JSON.stringify(data) });
-export const deletePosition = (account: string, id: string) =>
-  request<any>(`/assets/${account}/positions/${id}`, { method: 'DELETE' });
-export const quickUpdate = (account: string, totalValue: number) =>
-  request<any>(`/assets/${account}/quick-update`, { method: 'POST', body: JSON.stringify({ total_value: totalValue }) });
-
-export const getTransactions = (account: string, params?: Record<string, string>) => {
-  const qs = params ? '?' + new URLSearchParams(params).toString() : '';
-  return request<any[]>(`/assets/${account}/transactions${qs}`);
-};
-export const createTransaction = (account: string, data: any) =>
-  request<any>(`/assets/${account}/transactions`, { method: 'POST', body: JSON.stringify(data) });
-export const updateTransaction = (account: string, id: string, data: any) =>
-  request<any>(`/assets/${account}/transactions/${id}`, { method: 'PUT', body: JSON.stringify(data) });
-export const deleteTransaction = (account: string, id: string) =>
-  request<any>(`/assets/${account}/transactions/${id}`, { method: 'DELETE' });
-
 // Projections
 export const getProjections = () => request<any>('/projections');
 export const updateProjections = (data: any) =>
@@ -60,11 +34,23 @@ export const updateProjectionCategory = (catId: string, data: any) =>
   request<any>(`/projections/categories/${catId}`, { method: 'PUT', body: JSON.stringify(data) });
 export const getProjectionSummary = () => request<any>('/projections/summary');
 export const getForecast = () => request<any>('/projections/forecast');
-export const getCombinedForecast = (body: {
-  extra_data_dirs?: string[];
-  extra_accounts?: any[];
-  profile_labels?: string[];
-}) => request<any>('/projections/combined-forecast', { method: 'POST', body: JSON.stringify(body) });
+
+/** Changes to try without saving them. An empty or null field means "use the current setting". */
+export interface Overrides {
+  retirement_age?: number | null;
+  contribution_growth_pct?: number | null;
+  extra_monthly?: number | null;
+  exclude_events?: string[];
+  typical_growth?: boolean;
+}
+export interface ForecastBody { extra_data_dirs?: string[]; profile_labels?: string[]; overrides?: Overrides }
+
+export const getCombinedForecast = (body: ForecastBody) =>
+  request<any>('/projections/combined-forecast', { method: 'POST', body: JSON.stringify(body) });
+export const getForecastRange = (body: ForecastBody) =>
+  request<any>('/projections/range', { method: 'POST', body: JSON.stringify(body) });
+export const getProgress = (baseline?: string) =>
+  request<any>(`/projections/progress${baseline ? `?baseline=${encodeURIComponent(baseline)}` : ''}`);
 
 // Alternatives
 export const getAlternatives = () => request<any[]>('/alternatives');
@@ -87,11 +73,9 @@ export const getResidencySummary = (year?: number) =>
   request<any[]>(`/travel/residency-summary${year ? `?year=${year}` : ''}`);
 export const getKnownLocations = () => request<any>('/travel/locations');
 
-// Exchange rates & market
+// Exchange rates
 export const getExchangeRates = () => request<any>('/exchange-rates');
 export const refreshExchangeRates = () => request<any>('/exchange-rates/refresh', { method: 'POST' });
-export const getMarketPrices = () => request<any>('/market/prices');
-export const refreshMarketPrices = () => request<any>('/market/refresh', { method: 'POST' });
 
 // Dashboard
 export const getNetWorth = () => request<any>('/dashboard/net-worth');
@@ -134,3 +118,9 @@ export const deleteDebt = (id: string) =>
 export const exportBackup = () => request<any>('/backup');
 export const restoreBackup = (data: any) =>
   request<any>('/backup/restore', { method: 'POST', body: JSON.stringify(data) });
+export const getAutomaticBackups = () => request<any>('/backup/automatic');
+export const restoreAutomaticBackup = (id: string) =>
+  request<any>(`/backup/automatic/${id}/restore`, { method: 'POST' });
+
+// App updates
+export const getUpdates = (force = false) => request<any>(`/updates${force ? '?force=true' : ''}`);

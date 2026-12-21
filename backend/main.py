@@ -4,43 +4,32 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import settings
 from .storage import read_json, write_json
-from .api import accounts, projections, alternatives, travel, exchange_rates, market_data, dashboard, life_events, profiles, debts, backup
+from .api import accounts, projections, alternatives, travel, exchange_rates, dashboard, life_events, profiles, debts, backup, updates
+from .security import LocalOnlyMiddleware
 from .services.exchange_rate_service import fetch_exchange_rates
-from .services.stock_price_service import fetch_stock_prices
-from .services.crypto_price_service import fetch_crypto_prices
+from .version import VERSION
 
 logger = logging.getLogger(__name__)
+
+
+async def refresh_rates() -> None:
+    rates = await fetch_exchange_rates()
+    # When every source is unreachable the last known rates are better than none.
+    if rates.get("rates") or not settings.exchange_rates_path.exists():
+        write_json(settings.exchange_rates_path, rates)
 
 
 async def background_refresh_loop():
     while True:
         try:
             await asyncio.sleep(settings.auto_refresh_interval_minutes * 60)
-            logger.info("Running background refresh...")
-
-            # Exchange rates
-            rates = await fetch_exchange_rates()
-            write_json(settings.exchange_rates_path, rates)
-
-            user_settings = read_json(settings.settings_path) or {}
-            tickers: set[str] = set()
-            yahoo_map = user_settings.get("yahoo_finance_symbols", {})
-            coingecko_ids = user_settings.get("coingecko_ids", {})
-
-            cache = read_json(settings.market_cache_path) or {"stocks": {}, "crypto": {}}
-            if tickers:
-                cache["stocks"] = await fetch_stock_prices(tickers, yahoo_map)
-            if coingecko_ids:
-                cache["crypto"] = await fetch_crypto_prices(coingecko_ids)
-            write_json(settings.market_cache_path, cache)
-
-            logger.info("Background refresh complete")
+            await refresh_rates()
+            profiles.backup_all_profiles()  # no-op unless it's a new day and something changed
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -60,10 +49,11 @@ async def lifespan(app: FastAPI):
     from .config import get_data_dir
     get_data_dir().mkdir(parents=True, exist_ok=True)
 
+    profiles.backup_all_profiles()
+
     # Initial fetch
     try:
-        rates = await fetch_exchange_rates()
-        write_json(settings.exchange_rates_path, rates)
+        await refresh_rates()
     except Exception as e:
         logger.error(f"Initial rate fetch failed: {e}")
 
@@ -76,15 +66,9 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Finance Tracker", lifespan=lifespan)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# The interactive API docs are off: nothing in the app uses them.
+app = FastAPI(title="Finance Tracker", version=VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(LocalOnlyMiddleware)
 
 app.include_router(profiles.router)
 app.include_router(accounts.router)
@@ -95,13 +79,13 @@ app.include_router(life_events.router)
 app.include_router(alternatives.router)
 app.include_router(travel.router)
 app.include_router(exchange_rates.router)
-app.include_router(market_data.router)
+app.include_router(updates.router)
 app.include_router(dashboard.router)
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "app": "finance-tracker", "version": VERSION}
 
 
 @app.get("/api/settings")
@@ -111,7 +95,6 @@ def get_settings():
     return read_json(settings.settings_path) or {
         "display_currency": "USD",
         "auto_refresh_interval_minutes": 15,
-        "coingecko_ids": {"BTC": "bitcoin", "ETH": "ethereum"},
     }
 
 

@@ -1,11 +1,23 @@
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, ipcMain, session, shell } from 'electron';
 import { spawn, ChildProcess } from 'child_process';
 import * as path from 'path';
 import * as http from 'http';
 import * as fs from 'fs';
+import { randomBytes } from 'crypto';
 
 let mainWindow: BrowserWindow | null = null;
 let backendProcess: ChildProcess | null = null;
+
+const PORT = 8200;
+const APP_ORIGIN = `http://localhost:${PORT}`;
+const TOKEN_HEADER = 'X-FT-Token';
+/**
+ * A new secret each launch, shared only with the backend this process starts. The backend refuses
+ * any /api request without it, so other programs and web pages can't read or change the data.
+ */
+const API_TOKEN = randomBytes(32).toString('hex');
+/** Links in the app that may open in the user's browser. */
+const EXTERNAL_LINKS = ['https://github.com/WillPerryyy/finance-tracker/'];
 
 // ─── Path helpers ────────────────────────────────────────────────────────────
 
@@ -31,32 +43,37 @@ function getBackendCmd(): { cmd: string; args: string[] } {
   const pyCmd = process.platform === 'win32' ? 'py' : 'python3';
   return {
     cmd: pyCmd,
-    args: ['-m', 'uvicorn', 'backend.main:app', '--host', '127.0.0.1', '--port', '8200', '--reload'],
+    args: ['-m', 'uvicorn', 'backend.main:app', '--host', '127.0.0.1', '--port', String(PORT)],
   };
 }
 
 // ─── Backend management ───────────────────────────────────────────────────────
 
-function waitForBackend(port = 8200, maxAttempts = 300): Promise<boolean> {
+/**
+ * Resolves true once the backend we started answers with our token. Checking a private endpoint,
+ * not just /health, means some other program on the port is never mistaken for it.
+ */
+function waitForBackend(proc: ChildProcess, maxAttempts = 300): Promise<boolean> {
   return new Promise(resolve => {
     let attempts = 0;
+    let done = false;
+    const finish = (ok: boolean) => { if (!done) { done = true; resolve(ok); } };
+    proc.once('exit', () => finish(false));   // e.g. the port is already in use
     const check = () => {
-      const req = http.get(`http://127.0.0.1:${port}/health`, res => {
-        if (res.statusCode === 200) { resolve(true); }
-        else { retry(); }
-      });
-      req.on('error', retry);
-      req.setTimeout(500, () => { req.destroy(); retry(); });
+      if (done) return;
+      backendRequest('GET', '/api/profiles', undefined, 500)
+        .then(res => (res.status === 200 ? finish(true) : retry()))
+        .catch(retry);
     };
     const retry = () => {
-      if (++attempts >= maxAttempts) { resolve(false); return; }
+      if (++attempts >= maxAttempts) { finish(false); return; }
       setTimeout(check, 100);
     };
     check();
   });
 }
 
-async function startBackend(dataDir: string): Promise<void> {
+async function startBackend(dataDir: string): Promise<boolean> {
   if (backendProcess) {
     backendProcess.kill();
     backendProcess = null;
@@ -71,12 +88,13 @@ async function startBackend(dataDir: string): Promise<void> {
   // For the packaged backend_server.exe, pass data-dir and port as CLI args.
   // For dev (uvicorn), pass data-dir via env var (DATA_DIR).
   const fullArgs = app.isPackaged
-    ? [...args, '--host', '127.0.0.1', '--port', '8200', '--data-dir', dataDir]
+    ? [...args, '--host', '127.0.0.1', '--port', String(PORT), '--data-dir', dataDir]
     : args;
 
   backendProcess = spawn(cmd, fullArgs, {
     cwd,
-    env: { ...process.env, DATA_DIR: dataDir },
+    // FT_PARENT_PID: the backend stops itself if this process goes away, even in a crash.
+    env: { ...process.env, DATA_DIR: dataDir, FT_API_TOKEN: API_TOKEN, FT_PARENT_PID: String(process.pid) },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -84,8 +102,7 @@ async function startBackend(dataDir: string): Promise<void> {
   backendProcess.stderr?.on('data', d => process.stdout.write(`[backend] ${d}`));
   backendProcess.on('error', err => console.error('Backend spawn error:', err));
 
-  const ready = await waitForBackend();
-  if (!ready) console.warn('Backend did not respond in time — opening window anyway');
+  return waitForBackend(backendProcess);
 }
 
 // ─── Window ───────────────────────────────────────────────────────────────────
@@ -95,6 +112,13 @@ function getIconPath(): string {
     ? path.join(process.resourcesPath, 'icon.ico')
     : path.join(getProjectRoot(), 'assets', 'icon.ico');
 }
+
+const FAILED_HTML = `<!doctype html><html><head><meta charset="utf-8"><style>
+  html,body{margin:0;height:100%;background:#1e2a3a;color:#fff;font-family:"Segoe UI",sans-serif}
+  body{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center}
+  h1{font-size:20px;font-weight:600;margin:0} p{margin:0;max-width:460px;line-height:1.5;color:rgba(255,255,255,.75);font-size:14px}
+</style></head><body><h1>Finance Tracker couldn’t start</h1>
+<p>Another program may be using the connection it needs (port ${PORT}). Close other copies of Finance Tracker, or restart your computer, then open it again. Your data is safe.</p></body></html>`;
 
 const SPLASH_HTML = `<!doctype html><html><head><meta charset="utf-8"><style>
   html,body{margin:0;height:100%;background:#1e2a3a;color:#fff;font-family:"Segoe UI",sans-serif}
@@ -133,54 +157,52 @@ function createWindow(): void {
     mainWindow?.show();
   });
   mainWindow.on('closed', () => { mainWindow = null; });
+
+  // The window only ever shows the app. Approved links open in the user's own browser.
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (EXTERNAL_LINKS.some(prefix => url.startsWith(prefix))) void shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (new URL(url).origin !== APP_ORIGIN) event.preventDefault();
+  });
+}
+
+/** Adds the secret to requests the app's own window makes to its backend, and to nothing else. */
+function attachToken(): void {
+  session.defaultSession.webRequest.onBeforeSendHeaders({ urls: [`${APP_ORIGIN}/api/*`] }, (details, callback) => {
+    callback({ requestHeaders: { ...details.requestHeaders, [TOKEN_HEADER]: API_TOKEN } });
+  });
 }
 
 function loadApp(): void {
-  mainWindow?.loadURL('http://localhost:8200');
+  mainWindow?.loadURL(APP_ORIGIN);
 }
 
 // ─── IPC helpers ─────────────────────────────────────────────────────────────
 
-/** Fetch JSON from the backend API (backend must be running on port 8200). */
-function backendGet(path: string): Promise<any> {
+function backendRequest(method: string, urlPath: string, payload?: object, timeout = 3000): Promise<{ status: number; body: any }> {
   return new Promise((resolve, reject) => {
-    const req = http.get(`http://127.0.0.1:8200${path}`, res => {
-      let body = '';
-      res.on('data', d => { body += d; });
-      res.on('end', () => {
-        try { resolve(JSON.parse(body)); }
-        catch { reject(new Error('Invalid JSON')); }
-      });
-    });
-    req.on('error', reject);
-    req.setTimeout(3000, () => { req.destroy(); reject(new Error('Timeout')); });
-  });
-}
-
-function backendPost(path: string, payload: object): Promise<any> {
-  return new Promise((resolve, reject) => {
-    const body = JSON.stringify(payload);
-    const opts = {
-      hostname: '127.0.0.1',
-      port: 8200,
-      path,
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
-    };
-    const req = http.request(opts, res => {
+    const body = payload === undefined ? undefined : JSON.stringify(payload);
+    const headers: Record<string, string | number> = { [TOKEN_HEADER]: API_TOKEN };
+    if (body !== undefined) { headers['Content-Type'] = 'application/json'; headers['Content-Length'] = Buffer.byteLength(body); }
+    const req = http.request({ hostname: '127.0.0.1', port: PORT, path: urlPath, method, headers }, res => {
       let data = '';
       res.on('data', d => { data += d; });
       res.on('end', () => {
-        try { resolve(JSON.parse(data)); }
+        try { resolve({ status: res.statusCode ?? 0, body: JSON.parse(data) }); }
         catch { reject(new Error('Invalid JSON')); }
       });
     });
     req.on('error', reject);
-    req.setTimeout(3000, () => { req.destroy(); reject(new Error('Timeout')); });
-    req.write(body);
+    req.setTimeout(timeout, () => { req.destroy(new Error('Timeout')); });
+    if (body !== undefined) req.write(body);
     req.end();
   });
 }
+
+const backendGet = async (urlPath: string) => (await backendRequest('GET', urlPath)).body;
+const backendPost = async (urlPath: string, payload: object) => (await backendRequest('POST', urlPath, payload)).body;
 
 // Wire IPC handlers — proxy to backend REST API so preload.ts calls work.
 ipcMain.handle('profiles:list', async () => {
@@ -204,19 +226,13 @@ ipcMain.handle('profiles:create', async (_event, name: string) => {
 });
 
 ipcMain.handle('profiles:select', async (_event, id: string) => {
-  try { return await backendPost(`/api/profiles/${id}/activate`, {}); }
+  try { return await backendPost(`/api/profiles/${encodeURIComponent(id)}/activate`, {}); }
   catch { return null; }
 });
 
 ipcMain.handle('profiles:delete', async (_event, id: string) => {
-  return new Promise((resolve, reject) => {
-    const opts = { hostname: '127.0.0.1', port: 8200, path: `/api/profiles/${id}`, method: 'DELETE' };
-    const req = http.request(opts, res => {
-      let data = ''; res.on('data', d => { data += d; }); res.on('end', () => resolve(true));
-    });
-    req.on('error', reject);
-    req.end();
-  }).catch(() => false);
+  try { return (await backendRequest('DELETE', `/api/profiles/${encodeURIComponent(id)}`)).status === 200; }
+  catch { return false; }
 });
 
 // ─── App lifecycle ────────────────────────────────────────────────────────────
@@ -244,9 +260,10 @@ app.whenReady().then(async () => {
   fs.mkdirSync(dataDir, { recursive: true });
 
   // Window (with splash) and backend start in parallel.
+  attachToken();
   createWindow();
-  await startBackend(dataDir);
-  loadApp();
+  if (await startBackend(dataDir)) loadApp();
+  else mainWindow?.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(FAILED_HTML));
 });
 
 app.on('window-all-closed', () => {

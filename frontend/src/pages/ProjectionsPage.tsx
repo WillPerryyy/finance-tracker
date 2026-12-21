@@ -10,6 +10,9 @@ import {
 
 /** Account types a savings goal counts unless you choose otherwise (matches the forecast engine). */
 const GOAL_DEFAULT_TYPES = ['cash', 'checking', 'brokerage', 'isa', 'other'];
+import MarketRange from '../components/projections/MarketRange';
+import ComparePlans from '../components/projections/ComparePlans';
+import PlanProgress from '../components/projections/PlanProgress';
 import Modal from '../components/shared/Modal';
 import {
   PageHeader, Panel, Loading, EmptyState, Icon, Segmented, ProfileIncluder, useIncludedProfiles,
@@ -172,12 +175,11 @@ export default function ProjectionsPage() {
   const [form, setForm] = useState<EventForm>({ ...EMPTY_EVENT });
   const [saving, setSaving] = useState(false);
 
+  const body = useMemo(() => ({ extra_data_dirs: extra.map(x => x.dataDir), profile_labels: extra.map(x => x.label) }), [extra]);
   const reload = useCallback(async () => {
     try {
       const [f, e, d, a] = await Promise.all([
-        extra.length > 0
-          ? getCombinedForecast({ extra_data_dirs: extra.map(x => x.dataDir), profile_labels: extra.map(x => x.label) })
-          : getForecast(),
+        extra.length > 0 ? getCombinedForecast(body) : getForecast(),
         getLifeEvents(),
         getDebts().catch(() => []),
         getAccounts().catch(() => []),
@@ -185,7 +187,7 @@ export default function ProjectionsPage() {
       setData(f); setEvents(Array.isArray(e) ? e : []); setDebts(d ?? []); setAccounts(a ?? []);
     } catch { setData(null); }
     finally { setLoading(false); }
-  }, [extra]);
+  }, [extra, body]);
 
   useEffect(() => { reload(); }, [reload]);
   useEffect(() => { setHidden(new Set()); }, [mode]);
@@ -360,6 +362,7 @@ export default function ProjectionsPage() {
   const toggle = (key: string) => setHidden(h => { const n = new Set(h); if (n.has(key)) n.delete(key); else n.add(key); return n; });
   const tableRows = forecast.filter(r => everyYear || r.year === currentYear || r.year % 5 === 0 || r.year === retireYear);
   const highGrowth = (data.account_series ?? []).filter((s: any) => s.kind === 'asset' && s.rate_pct > HIGH_GROWTH_PCT && !s.key.startsWith('event:'));
+  const highGrowthNames: string[] = highGrowth.map(displayName);
   const totalShort = warnings.reduce((s, w) => s + w.shortfall, 0);
   const pctSaved = target > 0 ? Math.min(100, Math.max(0, (now / target) * 100)) : 0;
 
@@ -481,7 +484,7 @@ export default function ProjectionsPage() {
           <div>
             <p className="stat-label">Saving each year</p>
             <p className="stat-value mt-1">{data.annual_savings > 0 ? money(data.annual_savings, cur) : 'Nothing set'}</p>
-            <p className="stat-note">{data.employer_match > 0 ? `${money(data.employer_match, cur)} of it from your employer` : data.annual_savings > 0 ? `${money(data.annual_savings / 12, cur)} a month` : 'Add contributions on the Accounts page'}</p>
+            <p className="stat-note">{data.employer_match > 0 ? `${money(data.employer_match, cur)} of it from your employer` : data.annual_savings > 0 ? `${money(data.annual_savings / 12, cur)} a month` : 'Add contributions on the Accounts page'}{data.annual_savings > 0 && data.contribution_growth_pct > 0 ? `, rising ${data.contribution_growth_pct}% a year` : ''}</p>
           </div>
           <div>
             <p className="stat-label">Target reached</p>
@@ -666,6 +669,8 @@ export default function ProjectionsPage() {
         </ul>
       </Panel>
 
+      <MarketRange body={body} version={data} real={real} target={target} retireYear={retireYear} highGrowth={highGrowthNames} />
+
       {/* Life events */}
       <Panel
         title="Life events"
@@ -714,6 +719,11 @@ export default function ProjectionsPage() {
           </div>
         )}
       </Panel>
+
+      <ComparePlans body={body} version={data} real={real} events={sortedEvents} highGrowth={highGrowthNames}
+        current={{ retirementAge: retireAge, age: ageFor(currentYear), growthPct: data.contribution_growth_pct ?? 0, currency: cur, target }} />
+
+      <PlanProgress accounts={accounts} debts={debts} version={data} withOthers={extra.length > 0} />
 
       {/* Year by year */}
       <Panel

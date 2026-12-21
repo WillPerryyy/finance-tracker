@@ -8,7 +8,7 @@ import { DebtFormDialog } from '../components/accounts/DebtForm';
 import { UpdateBalanceDialog, HistoryDialog } from '../components/accounts/BalanceDialogs';
 import { ImportDialog } from '../components/accounts/ImportDialog';
 import {
-  TYPE_DEFAULT_RETURNS, DEBT_LABELS, HIGH_GROWTH_PCT, LIMIT_YEAR,
+  TYPE_DEFAULT_RETURNS, DEBT_LABELS, HIGH_GROWTH_PCT,
   typeLabel, typeColor, typeRank, employeeContribution, employerMatch, taxBucket, TAX_LABELS, checkLimits,
 } from '../lib/accountTypes';
 import { money, relativeDate, daysSince, longDate, convert, STALE_AFTER_DAYS } from '../lib/format';
@@ -169,7 +169,7 @@ export default function AccountsPage() {
               {overLimits.map(l => (
                 <div key={l.id} className="callout callout-warn flex items-start gap-2">
                   <span className="mt-0.5"><Icon name="alert" size={16} /></span>
-                  <p>{l.label} add up to <strong>{money(l.total, l.currency)}</strong> a year, above the {LIMIT_YEAR} limit of {money(l.limit, l.currency)} ({l.accounts.join(', ')}).</p>
+                  <p>{l.label} add up to <strong>{money(l.total, l.currency)}</strong> a year, above the {l.year} limit of {money(l.limit, l.currency)} ({l.accounts.join(', ')}).{l.next ? ` In ${l.next.year} it’s ${money(l.next.limit, l.currency)}.` : ''}</p>
                 </div>
               ))}
               {staleCount > 0 && (

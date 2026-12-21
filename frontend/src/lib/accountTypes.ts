@@ -166,53 +166,71 @@ export function taxNote(type: string, override?: string | null): string {
 
 /* ─── Contribution limits ───────────────────────────────────────────────── */
 
-export const LIMIT_YEAR = 2026;
+interface LimitFigures {
+  deferral: number;        // 401(k) and 403(b) employee contributions, and separately 457(b)
+  catchUp50: number;       // extra from the year you turn 50
+  catchUp60: number;       // instead of catchUp50 in the years you turn 60 to 63
+  totalWithEmployer: number;
+  ira: number;
+  iraCatchUp50: number;
+  hsaSelf: number;
+  hsaFamily: number;
+  hsaCatchUp55: number;    // fixed by law, not adjusted for inflation
+  isa: number;             // UK, in GBP
+}
+
+/**
+ * Yearly limits. The IRS announces the next year's in the autumn (HSA figures in May), so add a
+ * year here each winter; the app moves to it on 1 January by itself.
+ *   2026: IRS news release IR-2025-111, Rev. Proc. 2025-19
+ *   2027: IRS Notice 2026-66, Rev. Proc. 2026-24
+ */
+export const LIMITS: Record<number, LimitFigures> = {
+  2026: { deferral: 24_500, catchUp50: 8_000, catchUp60: 11_250, totalWithEmployer: 72_000, ira: 7_500, iraCatchUp50: 1_100, hsaSelf: 4_400, hsaFamily: 8_750, hsaCatchUp55: 1_000, isa: 20_000 },
+  2027: { deferral: 25_500, catchUp50: 8_500, catchUp60: 11_750, totalWithEmployer: 75_000, ira: 7_500, iraCatchUp50: 1_100, hsaSelf: 4_500, hsaFamily: 9_000, hsaCatchUp55: 1_000, isa: 20_000 },
+};
+
+/** The year whose limits apply: this year, or the newest the app knows about. */
+export function limitYear(year = new Date().getFullYear()): number {
+  const known = Object.keys(LIMITS).map(Number).sort((a, b) => a - b);
+  return known.filter(y => y <= year).pop() ?? known[0];
+}
 
 interface LimitGroup {
   id: string;
   label: string;
   types: string[];
   currency: string;
-  limit: (age: number, acc?: any) => number;
+  limit: (y: LimitFigures, age: number, acc?: any) => number;
   includesMatch?: boolean;
 }
 
-/** IRS limits for 2026 (and the UK ISA allowance). Employee contributions only, unless noted. */
+const catchUp = (y: LimitFigures, age: number) => (age >= 60 && age <= 63 ? y.catchUp60 : age >= 50 ? y.catchUp50 : 0);
+
+/** Employee contributions only, unless noted. `age` is the age reached during the year. */
 export const LIMIT_GROUPS: LimitGroup[] = [
-  {
-    id: 'elective', label: '401(k) and 403(b) contributions', types: ['401k', '403b'], currency: 'USD',
-    limit: age => 24_500 + (age >= 60 && age <= 63 ? 11_250 : age >= 50 ? 8_000 : 0),
-  },
-  {
-    id: '457b', label: '457(b) contributions', types: ['457b'], currency: 'USD',
-    limit: age => 24_500 + (age >= 50 ? 8_000 : 0),
-  },
-  {
-    id: 'total_dc', label: 'Total 401(k) and 403(b) contributions including your employer', types: ['401k', '403b'], currency: 'USD',
-    limit: age => 72_000 + (age >= 60 && age <= 63 ? 11_250 : age >= 50 ? 8_000 : 0), includesMatch: true,
-  },
-  {
-    id: 'ira', label: 'IRA contributions (traditional and Roth combined)', types: ['traditional_ira', 'roth_ira'], currency: 'USD',
-    limit: age => 7_500 + (age >= 50 ? 1_100 : 0),
-  },
-  {
-    id: 'hsa', label: 'HSA contributions including your employer', types: ['hsa'], currency: 'USD',
-    limit: (age, acc) => (acc?.hsa_coverage === 'family' ? 8_750 : 4_400) + (age >= 55 ? 1_000 : 0), includesMatch: true,
-  },
-  {
-    id: 'isa', label: 'ISA allowance', types: ['isa'], currency: 'GBP',
-    limit: () => 20_000,
-  },
+  { id: 'elective', label: '401(k) and 403(b) contributions', types: ['401k', '403b'], currency: 'USD', limit: (y, age) => y.deferral + catchUp(y, age) },
+  { id: '457b', label: '457(b) contributions', types: ['457b'], currency: 'USD', limit: (y, age) => y.deferral + catchUp(y, age) },
+  { id: 'total_dc', label: 'Total 401(k) and 403(b) contributions including your employer', types: ['401k', '403b'], currency: 'USD', includesMatch: true, limit: (y, age) => y.totalWithEmployer + catchUp(y, age) },
+  { id: 'ira', label: 'IRA contributions (traditional and Roth combined)', types: ['traditional_ira', 'roth_ira'], currency: 'USD', limit: (y, age) => y.ira + (age >= 50 ? y.iraCatchUp50 : 0) },
+  { id: 'hsa', label: 'HSA contributions including your employer', types: ['hsa'], currency: 'USD', includesMatch: true, limit: (y, age, acc) => (acc?.hsa_coverage === 'family' ? y.hsaFamily : y.hsaSelf) + (age >= 55 ? y.hsaCatchUp55 : 0) },
+  { id: 'isa', label: 'ISA allowance', types: ['isa'], currency: 'GBP', limit: y => y.isa },
 ];
 
-export interface LimitCheck { id: string; label: string; total: number; limit: number; currency: string; accounts: string[] }
+export interface LimitCheck {
+  id: string; label: string; total: number; limit: number; currency: string; accounts: string[]; year: number;
+  /** Next year's limit, once it's been announced and if it's different. */
+  next: { year: number; limit: number } | null;
+}
 
 /**
  * Yearly contributions per limit group, flagged when over. `accounts` should already include any
  * unsaved edits. Salary is in display currency.
  */
-export function checkLimits(accounts: any[], birthYear: number | null | undefined, rates: Record<string, number> | undefined, salary = 0, displayCurrency = 'USD'): LimitCheck[] {
-  const age = birthYear ? LIMIT_YEAR - birthYear : 0;
+export function checkLimits(
+  accounts: any[], birthYear: number | null | undefined, rates: Record<string, number> | undefined,
+  salary = 0, displayCurrency = 'USD', year = limitYear(),
+): LimitCheck[] {
   const out: LimitCheck[] = [];
   for (const g of LIMIT_GROUPS) {
     const members = accounts.filter(a => g.types.includes(a.account_type));
@@ -224,8 +242,15 @@ export function checkLimits(accounts: any[], birthYear: number | null | undefine
       const amount = employeeContribution(a) + (g.includesMatch ? employerMatch(a, sal) : 0);
       total += convert(amount, cur, g.currency, rates);
     }
-    const limit = g.limit(age, members[0]);
-    if (total > limit + 0.5) out.push({ id: g.id, label: g.label, total, limit, currency: g.currency, accounts: members.map(m => m.name) });
+    const limitIn = (y: number) => g.limit(LIMITS[y], birthYear ? y - birthYear : 0, members[0]);
+    const limit = limitIn(year);
+    const nextLimit = LIMITS[year + 1] ? limitIn(year + 1) : limit;
+    if (total > limit + 0.5) {
+      out.push({
+        id: g.id, label: g.label, total, limit, currency: g.currency, accounts: members.map(m => m.name), year,
+        next: nextLimit !== limit ? { year: year + 1, limit: nextLimit } : null,
+      });
+    }
   }
   return out;
 }

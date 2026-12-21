@@ -12,12 +12,14 @@ Everything stays on your computer. There's no sign-up, no bank login and no clou
 
 There are two files on the release page:
 
-- **FinanceTracker-Setup-1.0.0.exe** installs the app and adds a desktop shortcut. Use this one.
-- **FinanceTracker-1.0.0.exe** runs without installing, from anywhere, but takes a few seconds longer to open each time.
+- **FinanceTracker-Setup-1.1.0.exe** installs the app and adds a desktop shortcut. Use this one.
+- **FinanceTracker-1.1.0.exe** runs without installing, from anywhere, but takes a few seconds longer to open each time.
 
 The app isn't code-signed (that costs a few hundred dollars a year), so Windows will probably show a blue "Windows protected your PC" box the first time. Click **More info**, then **Run anyway**.
 
 It's Windows only for now.
+
+The app tells you when a new version is out. Run the new installer over the old one; your data stays where it is.
 
 ## What it does
 
@@ -35,6 +37,8 @@ It's Windows only for now.
 
 ![Life events](marketing/screenshots/07-life-events.png)
 
+The forecast also shows where good and poor markets could leave you, compares two plans side by side (retire at 60 or 65, buy or rent), and tells you whether you're ahead of or behind what it said in earlier months.
+
 **Retirement income.** What your savings could pay you each month after tax, how long it lasts at different withdrawal rates, when Social Security kicks in, and which accounts to draw from first.
 
 ![Retirement income](marketing/screenshots/08-retirement.png)
@@ -47,9 +51,9 @@ The people and numbers in these screenshots are made up.
 
 ## Your data
 
-Your data is saved in `%APPDATA%\finance-tracker\data` on your own computer. Nothing is uploaded. The app only goes online to fetch exchange rates (from open.er-api.com, falling back to frankfurter.app) and, if you set them up under Settings, crypto and stock prices.
+Your data is saved in `%APPDATA%\finance-tracker\data` on your own computer. Nothing is uploaded. The app only goes online to fetch exchange rates (from open.er-api.com, falling back to frankfurter.app) and to ask GitHub whether there's a newer version, which you can turn off in Settings. Only the app's own window can talk to the part that holds your data; websites and other programs are refused.
 
-Settings has a **Download a backup** button. Uninstalling the app from Windows Settings leaves your data in place; delete that folder too if you want it gone.
+The app keeps its own copies of the last 10 days you changed something, and Settings has a **Download a backup** button for keeping one somewhere else. Uninstalling the app from Windows Settings leaves your data in place; delete that folder too if you want it gone.
 
 ## A note on the numbers
 
@@ -61,13 +65,16 @@ You'll need Node.js 20+ and Python 3.12+.
 
 ```bash
 npm install
-cd frontend && npm install && npm run build && cd ..
-pip install -r backend/requirements.txt pyinstaller
-py -m PyInstaller backend.spec --noconfirm
+npm --prefix frontend install
+npm run setup:backend
+npm --prefix frontend run build
+npm run build:backend
 npx tsc -p tsconfig.electron.json
 npx electron-builder --win
 ```
 
-The installer ends up in `release/`. To work on it with live reload, run `py -m uvicorn backend.main:app --port 8200` in one terminal and `npm run dev` in `frontend/` in another.
+`setup:backend` makes a clean Python environment in `.venv-build`, so nothing else on your computer gets bundled. The installer ends up in `release/`.
+
+`npm test` checks the forecast maths, contribution limits, backups and access rules. To work on the app with live reload, run `.venv-build\Scripts\python -m uvicorn backend.main:app --port 8200` in one terminal and `npm run dev` in `frontend/` in another.
 
 The screenshots and promo video come from `marketing/`: `make_demo_data.py` writes the made-up demo profile and `capture.mjs` drives the app in Chrome to produce them.

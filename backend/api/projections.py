@@ -1,12 +1,19 @@
 import datetime
+import logging
 from collections import defaultdict
 from pathlib import Path
+from typing import Callable
 
 from fastapi import APIRouter, HTTPException
 
 from ..config import settings, get_data_dir
 from ..storage import read_json, write_json
 from ..models.projection import ProjectionsData, ProjectionCategory, ProjectionSettingsUpdate
+from ..services import forecast_history, market_range
+from ..services.market_range import HIGH_GROWTH
+from .profiles import profile_dirs
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/projections", tags=["projections"])
 
@@ -56,9 +63,9 @@ CASH_TYPES = {"cash", "checking"}
 # Where money comes from when the plan needs to pay for something and no account was named.
 # Retirement accounts are never drawn on automatically.
 LIQUID_ORDER = ["cash", "checking", "brokerage", "isa", "crypto", "alternative", "company_stock", "other"]
-# Where extra savings go when there's more to invest than the accounts' own contributions.
 # Accounts a savings goal counts when none are chosen: money you could reasonably spend on a deposit.
 GOAL_DEFAULT_TYPES = ("cash", "checking", "brokerage", "isa", "other")
+# Where extra savings go when there's more to invest than the accounts' own contributions.
 SAVINGS_TARGET_ORDER = ["brokerage", "isa", "cash", "checking", "401k", "403b", "roth_ira", "other"]
 
 DEFAULT_RETIREMENT_AGE = 65
@@ -83,6 +90,10 @@ def _fx(value: float, from_cur: str, to_cur: str, rates: dict) -> float:
 def _rate(acc_type: str, risk_profiles: dict) -> float:
     cfg = risk_profiles.get(acc_type) or DEFAULT_RISK_PROFILES.get(acc_type, {"expected_return": 0.07})
     return cfg.get("expected_return", 0.07) if isinstance(cfg, dict) else 0.07
+
+
+def _default_rate(acc_type: str) -> float:
+    return DEFAULT_RISK_PROFILES.get(acc_type, DEFAULT_RISK_PROFILES["other"])["expected_return"]
 
 
 def tax_bucket(acc_type: str, override: str | None = None) -> str:
@@ -137,20 +148,10 @@ def _amortized_payment(principal: float, annual_rate_pct: float, years: int) -> 
     return principal * r / (1 - (1 + r) ** -n)
 
 
-DEFAULT_CATEGORIES = [
-    {"id": "401k", "label": "401k", "currency": "USD"},
-    {"id": "uk_pension", "label": "UK Pension", "currency": "GBP"},
-    {"id": "alternatives", "label": "Alternative Investments", "currency": "USD"},
-    {"id": "crypto", "label": "Crypto", "currency": "USD"},
-    {"id": "company_stock", "label": "Company Stock", "currency": "USD"},
-    {"id": "property", "label": "Property", "currency": "USD"},
-]
-
-
 def _load() -> ProjectionsData:
     raw = read_json(settings.projections_path)
     if not raw:
-        return ProjectionsData(categories=[ProjectionCategory(**c) for c in DEFAULT_CATEGORIES])
+        return ProjectionsData(categories=[])
     return ProjectionsData(**raw)
 
 
@@ -167,6 +168,11 @@ def _simulate_forecast(
     life_events_data: dict | None = None,
     all_debts: list[dict] | None = None,
     profile_timelines: dict[str, int] | None = None,
+    profile_growth: dict[str, float] | None = None,
+    extra_yearly_savings: float = 0.0,
+    today: datetime.date | None = None,
+    market: Callable[[str, float, int, float], float] | None = None,
+    totals_only: bool = False,
 ) -> dict:
     """
     Year-by-year projection of every account and debt from today to retirement.
@@ -177,10 +183,15 @@ def _simulate_forecast(
       * Debts amortise monthly. Payments on debts you already have are assumed to be outside
         your savings; once one is paid off its payment can be redirected into savings.
       * Values are nominal. `real_total` deflates them to today's money with the inflation setting.
-    profile_timelines maps a partner's profile label to the year their contributions stop.
+      * Contributions and employer matches rise by `contribution_growth_pct` a year from next year.
+    profile_timelines maps a partner's profile label to the year their contributions stop, and
+    profile_growth to how fast (as a fraction) their contributions rise.
+    extra_yearly_savings is added to what you save each year (used when comparing plans).
+    market(type, rate, year, frac) multiplies a year's growth, for simulating good and bad markets.
+    totals_only skips the per-account detail, which simulations don't need.
     """
     display_currency = user_settings.get("display_currency", "USD")
-    today = datetime.date.today()
+    today = today or datetime.date.today()
     current_year = today.year
 
     assumed: list[str] = []
@@ -199,6 +210,7 @@ def _simulate_forecast(
     target_in_todays_money = user_settings.get("target_in_todays_money", True) is not False
     inflation = float(user_settings.get("inflation_pct", DEFAULT_INFLATION_PCT)) / 100
     salary = float(user_settings.get("salary") or 0)
+    contribution_growth = float(user_settings.get("contribution_growth_pct") or 0) / 100
     risk_profiles: dict = {**DEFAULT_RISK_PROFILES, **(user_settings.get("risk_profiles") or {})}
 
     retirement_year = birth_year + retirement_age
@@ -236,6 +248,7 @@ def _simulate_forecast(
             "match":     mat,
             "profile":   pl,
             "stop_year": (profile_timelines or {}).get(pl, retirement_year) if pl else retirement_year,
+            "raise":     (profile_growth or {}).get(pl, 0.0) if pl else contribution_growth,
         })
 
     # ── Debts ─────────────────────────────────────────────────────────────────
@@ -257,6 +270,7 @@ def _simulate_forecast(
             "paid_year": None,
         })
 
+    value_now = {s["key"]: s["value"] for s in sims} | {d["key"]: -d["balance"] for d in debts}
     current_assets = sum(s["value"] for s in sims)
     current_debts = sum(d["balance"] for d in debts)
     weighted_return = (sum(s["value"] * s["rate"] for s in sims) / current_assets) if current_assets else 0.0
@@ -288,14 +302,14 @@ def _simulate_forecast(
         sims.append({
             "key": "extra:savings", "name": "New savings", "type": "brokerage", "tax": "taxable",
             "value": amount, "rate": _rate("brokerage", risk_profiles), "employee": 0.0, "match": 0.0,
-            "profile": None, "stop_year": retirement_year,
+            "profile": None, "stop_year": retirement_year, "raise": 0.0,
         })
 
     def event_sim(key: str, name: str, t: str, value: float) -> dict:
         return {
             "key": key, "name": name, "type": t, "tax": tax_bucket(t), "value": value,
             "rate": _rate(t, risk_profiles), "employee": 0.0, "match": 0.0,
-            "profile": None, "stop_year": retirement_year,
+            "profile": None, "stop_year": retirement_year, "raise": 0.0,
         }
 
     def infl(year: int) -> float:
@@ -310,8 +324,11 @@ def _simulate_forecast(
 
     # Changes to saving, as (start, end_exclusive or None, kind, amount):
     #   "delta"    adds `amount` to what you save each year (negative means spending more)
-    #   "override" makes your own yearly saving equal to `amount`
+    #   "extra"    is a delta that rises with your contributions
+    #   "override" makes your own yearly saving equal to `amount` in its first year, rising after that
     adjustments: list[tuple[int, int | None, str, float]] = []
+    if extra_yearly_savings:
+        adjustments.append((current_year, None, "extra", extra_yearly_savings))
     scheduled_costs: list[tuple[int, int, float, str | None]] = []   # education: today's-money cost a year
     recurring_costs: list[tuple[int, int, float]] = []               # children: today's-money cost a year
 
@@ -412,8 +429,10 @@ def _simulate_forecast(
         # Growth and each account's own contributions
         for s in sims:
             s["value"] *= (1.0 + s["rate"]) ** frac
+            if market is not None:
+                s["value"] *= market(s["type"], s["rate"], year, frac)
             if year <= s["stop_year"]:
-                s["value"] += (s["employee"] + s["match"]) * frac
+                s["value"] += (s["employee"] + s["match"]) * (1 + s["raise"]) ** (year - current_year) * frac
 
         # Debts amortise monthly
         months = max(1, round(12 * frac))
@@ -433,15 +452,21 @@ def _simulate_forecast(
                     d["paid_year"] = d["paid_year"] or year
 
         # Changes to what you save
-        base_saving = sum(s["employee"] for s in sims if not s["profile"] and year <= s["stop_year"])
+        base_saving = sum(
+            s["employee"] * (1 + s["raise"]) ** (year - current_year)
+            for s in sims if not s["profile"] and year <= s["stop_year"]
+        )
         extra = 0.0
         override = None
         for start, end, kind, amt in adjustments:
             if year >= start and (end is None or year < end):
+                rise = (1 + contribution_growth) ** max(0, year - max(start, current_year))
                 if kind == "delta":
                     extra += amt
+                elif kind == "extra":
+                    extra += amt * rise
                 else:
-                    override = amt
+                    override = amt * rise
         if override is not None:
             extra += override - base_saving
         for start, end, cost in recurring_costs:
@@ -462,6 +487,10 @@ def _simulate_forecast(
             warnings.append({"year": year, "shortfall": round(shortfall, 2)})
 
         # ── Row ───────────────────────────────────────────────────────────────
+        if totals_only:
+            forecast_rows.append({"year": year, "total": sum(s["value"] for s in sims) - sum(d["balance"] for d in debts),
+                                  "shortfall": shortfall})
+            continue
         by_type: dict[str, float] = {}
         by_account: dict[str, float] = {}
         by_tax: dict[str, float] = defaultdict(float)
@@ -495,6 +524,9 @@ def _simulate_forecast(
             "by_account": {k: round(v, 2) for k, v in by_account.items()},
             "by_tax":     {k: round(v, 2) for k, v in by_tax.items()},
         })
+
+    if totals_only:
+        return {"forecast": forecast_rows}
 
     last = forecast_rows[-1] if forecast_rows else None
 
@@ -538,12 +570,14 @@ def _simulate_forecast(
             "key": s["key"], "name": s["name"], "type": s["type"], "kind": "asset", "tax": s["tax"],
             "type_label": ACCOUNT_TYPE_LABELS.get(s["type"], s["type"].replace("_", " ").title()),
             "profile": s["profile"], "rate_pct": round(s["rate"] * 100, 2),
+            "value_now": round(value_now.get(s["key"], 0.0), 2),
         })
     for d in debts:
         account_series.append({
             "key": d["key"], "name": d["name"], "type": d["type"], "kind": "debt", "tax": None,
             "type_label": DEBT_LABELS.get(d["type"], "Debt"), "profile": d["profile"],
             "rate_pct": round(d["rate"] * 100, 2), "paid_year": d["paid_year"],
+            "value_now": round(value_now.get(d["key"], 0.0), 2),
         })
 
     return {
@@ -561,6 +595,7 @@ def _simulate_forecast(
         "annual_savings":               round(employee_total + match_total, 2),
         "employee_savings":             round(employee_total, 2),
         "employer_match":               round(match_total, 2),
+        "contribution_growth_pct":      round(contribution_growth * 100, 3),
         "salary":                       salary,
         "current_total":                round(current_assets - current_debts, 2),
         "current_assets":               round(current_assets, 2),
@@ -610,56 +645,124 @@ def update_category(cat_id: str, body: ProjectionCategory) -> ProjectionCategory
 
 # ── Forecast endpoints ────────────────────────────────────────────────────────
 
-@router.get("/forecast")
-def forecast() -> dict:
-    return _simulate_forecast(
-        user_settings=read_json(settings.settings_path) or {},
-        all_accounts=(read_json(settings.accounts_path) or {}).get("accounts", []),
-        rates=read_json(settings.exchange_rates_path) or {},
-        life_events_data=read_json(settings.life_events_path) or {},
-        all_debts=(read_json(settings.debts_path) or {}).get("debts", []),
-    )
+def _own_inputs() -> dict:
+    return {
+        "user_settings":    read_json(settings.settings_path) or {},
+        "all_accounts":     list((read_json(settings.accounts_path) or {}).get("accounts", [])),
+        "rates":            read_json(settings.exchange_rates_path) or {},
+        "life_events_data": read_json(settings.life_events_path) or {},
+        "all_debts":        list((read_json(settings.debts_path) or {}).get("debts", [])),
+    }
 
 
-@router.post("/combined-forecast")
-def combined_forecast(body: dict) -> dict:
+def _gather(body: dict) -> dict:
     """
-    Merge other profiles into this forecast.
+    Everything the simulation needs, from the active profile plus any others named in the body:
       extra_data_dirs : list[str]  data directories of the other profiles
       profile_labels  : list[str]  their display names, same order
+      overrides       : dict       changes to try without saving them (see _apply_overrides)
     Each partner's contributions stop at their own retirement year.
     """
-    extra_dirs = body.get("extra_data_dirs", [])
-    labels = body.get("profile_labels", [])
-    all_accounts: list[dict] = list((read_json(settings.accounts_path) or {}).get("accounts", []))
-    all_debts: list[dict] = list((read_json(settings.debts_path) or {}).get("debts", []))
+    inputs = _own_inputs()
+    labels = body.get("profile_labels") or []
     timelines: dict[str, int] = {}
-
+    growth: dict[str, float] = {}
     own_dir = get_data_dir().resolve()
-    for idx, data_dir in enumerate(extra_dirs):
-        p = Path(data_dir)
-        if p.resolve() == own_dir:
-            continue  # the active profile is already included
+    known = {p.resolve() for p in profile_dirs()}
+    for idx, data_dir in enumerate(body.get("extra_data_dirs") or []):
+        p = Path(data_dir).resolve()
+        if p == own_dir or p not in known:
+            continue  # the active profile is already included; anything that isn't a profile is ignored
         label = labels[idx] if idx < len(labels) else f"Profile {idx + 2}"
         theirs = read_json(p / "settings.json") or {}
         if theirs.get("birth_year"):
             timelines[label] = int(theirs["birth_year"]) + int(theirs.get("retirement_age") or DEFAULT_RETIREMENT_AGE)
+        growth[label] = float(theirs.get("contribution_growth_pct") or 0) / 100
         for acc in (read_json(p / "accounts.json") or {}).get("accounts", []):
-            all_accounts.append({**acc, "profile_label": label})
+            inputs["all_accounts"].append({**acc, "profile_label": label})
         for d in (read_json(p / "debts.json") or {}).get("debts", []):
-            all_debts.append({**d, "profile_label": label})
+            inputs["all_debts"].append({**d, "profile_label": label})
+    inputs["profile_timelines"] = timelines
+    inputs["profile_growth"] = growth
+    return _apply_overrides(inputs, body.get("overrides") or {})
 
-    for acc in body.get("extra_accounts", []):
-        all_accounts.append(dict(acc))
 
-    return _simulate_forecast(
-        user_settings=read_json(settings.settings_path) or {},
-        all_accounts=all_accounts,
-        rates=read_json(settings.exchange_rates_path) or {},
-        life_events_data=read_json(settings.life_events_path) or {},
-        all_debts=all_debts,
-        profile_timelines=timelines,
-    )
+def _apply_overrides(inputs: dict, overrides: dict) -> dict:
+    """
+    A copy of the inputs with some assumptions changed, for comparing plans:
+      retirement_age, contribution_growth_pct : replace the setting
+      extra_monthly   : save this much more (or less) a month, in the display currency
+      exclude_events  : ids of life events to leave out
+      typical_growth  : bring accounts growing faster than HIGH_GROWTH back to their type's usual rate
+    """
+    out = dict(inputs)
+    changed = {k: overrides[k] for k in ("retirement_age", "contribution_growth_pct") if overrides.get(k) is not None}
+    if changed:
+        out["user_settings"] = {**inputs["user_settings"], **changed}
+    if overrides.get("extra_monthly"):
+        out["extra_yearly_savings"] = float(overrides["extra_monthly"]) * 12
+    if overrides.get("exclude_events"):
+        skip = set(overrides["exclude_events"])
+        events = (inputs["life_events_data"] or {}).get("events", [])
+        out["life_events_data"] = {"events": [e for e in events if e.get("id") not in skip]}
+    if overrides.get("typical_growth"):
+        out = _with_typical_growth(out)
+    return out
+
+
+def _with_typical_growth(inputs: dict) -> dict:
+    risk = inputs["user_settings"].get("risk_profiles") or {}
+    accounts = []
+    for acc in inputs["all_accounts"]:
+        t = acc.get("account_type", "other")
+        rate = acc.get("expected_return")
+        rate = float(rate if rate is not None else _rate(t, {**DEFAULT_RISK_PROFILES, **risk}))
+        accounts.append({**acc, "expected_return": _default_rate(t)} if rate > HIGH_GROWTH else acc)
+    return {**inputs, "all_accounts": accounts}
+
+
+@router.get("/forecast")
+def forecast() -> dict:
+    result = _simulate_forecast(**_own_inputs())
+    try:
+        forecast_history.record(settings.snapshots_path, result)
+    except Exception as e:  # a full disk shouldn't stop the forecast from showing
+        logger.error("Couldn't save today's forecast: %s", e)
+    return result
+
+
+@router.post("/combined-forecast")
+def combined_forecast(body: dict) -> dict:
+    """The forecast with other profiles merged in and, optionally, assumptions changed. Nothing is saved."""
+    return _simulate_forecast(**_gather(body))
+
+
+@router.post("/range")
+def forecast_range(body: dict) -> dict:
+    """How much good and bad markets could move the forecast."""
+    inputs = _gather(body)
+    base = _simulate_forecast(**inputs)
+    result = market_range.simulate(
+        lambda market: _simulate_forecast(**inputs, market=market, totals_only=True)["forecast"], base)
+    typical = _with_typical_growth(inputs)
+    if typical["all_accounts"] != inputs["all_accounts"]:
+        t = _simulate_forecast(**typical)
+        result["typical"] = {
+            "totals": [r["total"] for r in t["forecast"]],
+            "at_retirement": t["projected_at_retirement"],
+            "at_retirement_real": t["projected_at_retirement_real"],
+            "target_hit_age": t["target_hit_age"],
+        }
+    return result
+
+
+@router.get("/progress")
+def progress(baseline: str | None = None) -> dict:
+    """Where an earlier forecast said you'd be today, against where you are."""
+    now = _simulate_forecast(**_own_inputs())
+    rates = read_json(settings.exchange_rates_path) or {}
+    return forecast_history.compare(
+        settings.snapshots_path, now, baseline, lambda v, cur: _fx(v, cur, now["currency"], rates))
 
 
 @router.get("/summary")

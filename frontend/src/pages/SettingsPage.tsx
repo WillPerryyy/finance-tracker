@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  getSettings, updateSettings, refreshExchangeRates, refreshMarketPrices, getExchangeRates, exportBackup, restoreBackup,
+  getSettings, updateSettings, refreshExchangeRates, getExchangeRates, exportBackup, restoreBackup,
+  getAutomaticBackups, restoreAutomaticBackup, getUpdates,
 } from '../api/client';
-import { PageHeader, Panel, Loading, Icon, Segmented, ConfirmDialog } from '../components/ui';
+import { PageHeader, Panel, Loading, Icon, Segmented, Switch, ConfirmDialog } from '../components/ui';
 import { useElectron } from '../contexts/ElectronContext';
 import { lastDueDate } from '../components/chrome';
 import { TYPE_ORDER, TYPE_DEFAULT_RETURNS, typeLabel, typeColor } from '../lib/accountTypes';
@@ -27,7 +28,9 @@ export default function SettingsPage() {
   const [fxUpdated, setFxUpdated] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [justSaved, setJustSaved] = useState(false);
-  const [resetKey, setResetKey] = useState(0);
+  const [automatic, setAutomatic] = useState<any>(null);
+  const [restoreAuto, setRestoreAuto] = useState<any | null>(null);
+  const [update, setUpdate] = useState<any>(null);
   const [restoreFile, setRestoreFile] = useState<any | null>(null);
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -35,8 +38,8 @@ export default function SettingsPage() {
   const normalise = (data: any) => ({
     ...data,
     risk_profiles: { ...DEFAULT_RISK, ...(data.risk_profiles ?? {}) },
-    yahoo_finance_symbols: data.yahoo_finance_symbols ?? {},
-    coingecko_ids: data.coingecko_ids ?? {},
+    contribution_growth_pct: data.contribution_growth_pct ?? 0,
+    check_updates: data.check_updates !== false,
     inflation_pct: data.inflation_pct ?? 2.5,
     target_in_todays_money: data.target_in_todays_money !== false,
     reminder: data.reminder ?? { cadence: 'off' },
@@ -45,6 +48,8 @@ export default function SettingsPage() {
   useEffect(() => {
     getSettings().then(d => { const n = normalise(d ?? {}); setSaved(n); setDraft(n); }).catch(() => { setSaved({}); setDraft(normalise({})); });
     getExchangeRates().then(r => setFxUpdated(r?.last_updated ?? null)).catch(() => {});
+    getAutomaticBackups().then(setAutomatic).catch(() => {});
+    getUpdates().then(setUpdate).catch(() => {});
   }, []);
 
   const dirty = useMemo(() => saved && draft && JSON.stringify(saved) !== JSON.stringify(draft), [saved, draft]);
@@ -72,12 +77,17 @@ export default function SettingsPage() {
     } finally { setBusy(null); }
   };
 
-  const refresh = async (what: 'rates' | 'prices') => {
-    setBusy(what);
-    try {
-      if (what === 'rates') { await refreshExchangeRates(); const r = await getExchangeRates(); setFxUpdated(r?.last_updated ?? null); }
-      else await refreshMarketPrices();
-    } catch { /* previous values stay in place */ }
+  const refresh = async () => {
+    setBusy('rates');
+    try { await refreshExchangeRates(); const r = await getExchangeRates(); setFxUpdated(r?.last_updated ?? null); }
+    catch { /* previous values stay in place */ }
+    finally { setBusy(null); }
+  };
+
+  const checkNow = async () => {
+    setBusy('update');
+    try { setUpdate({ ...(await getUpdates(true)), checked: true }); }
+    catch { setUpdate((u: any) => ({ ...u, error: true, checked: true })); }
     finally { setBusy(null); }
   };
 
@@ -135,6 +145,12 @@ export default function SettingsPage() {
             <div className="affix"><span>{currencySymbol(cur)}</span><input id="set-target" type="number" min={0} value={draft.retirement_target || ''} placeholder="0"
               onChange={e => set('retirement_target', e.target.value ? Number(e.target.value) : 0)} /></div>
             <p className="form-hint">Roughly 25 times the yearly spending your savings need to cover.</p>
+          </div>
+          <div>
+            <label className="form-label" htmlFor="set-raise">Raise contributions each year</label>
+            <div className="affix"><input id="set-raise" type="number" step={0.5} min={0} max={20} value={draft.contribution_growth_pct}
+              onChange={e => set('contribution_growth_pct', Number(e.target.value))} /><span>%</span></div>
+            <p className="form-hint">For savings that grow with your pay. 2 to 3% matches typical raises. Employer contributions rise too.</p>
           </div>
         </div>
       </Panel>
@@ -231,28 +247,46 @@ export default function SettingsPage() {
           </label>
         </div>
         {restoreError && <p className="text-[13px] text-negative mt-3">{restoreError}</p>}
+        {automatic && (
+          <div className="mt-5 pt-4" style={{ borderTop: '1px solid var(--color-border)' }}>
+            <p className="fieldset-title">Automatic copies</p>
+            <p className="text-[13px] muted mt-1">The app saves a copy each day you change something and keeps the last {automatic.keep}. They’re on this computer, so still download one now and then in case the computer is lost.</p>
+            {automatic.backups.length === 0 ? <p className="text-[13px] faint mt-2">None yet. The first is made the next time you open the app after adding an account.</p> : (
+              <ul className="mt-2">
+                {automatic.backups.map((b: any) => (
+                  <li key={b.id} className="flex items-center justify-between gap-3 py-1.5 text-[13.5px]" style={{ borderTop: '1px solid var(--color-border)' }}>
+                    <span>{longDate(b.made_at.slice(0, 10))} <span className="faint">at {b.made_at.slice(11, 16)}, {b.accounts} {b.accounts === 1 ? 'account' : 'accounts'}</span></span>
+                    <button className="btn btn-sm btn-ghost" onClick={() => setRestoreAuto(b)}>Restore</button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
         <p className="form-hint mt-3">Accounts, debts and the forecast can also be exported as CSV from their own pages.</p>
       </Panel>
 
       <Panel
         title="Exchange rates"
         sub={fxUpdated ? `Last fetched ${relativeDate(fxUpdated.slice(0, 10)).toLowerCase()}. They refresh automatically while the app is open.` : 'Used to convert GBP, EUR and other balances.'}
-        actions={<button className="btn btn-sm btn-secondary" onClick={() => refresh('rates')} disabled={busy !== null}><Icon name="refresh" size={15} /> {busy === 'rates' ? 'Refreshing…' : 'Refresh now'}</button>}
+        actions={<button className="btn btn-sm btn-secondary" onClick={refresh} disabled={busy !== null}><Icon name="refresh" size={15} /> {busy === 'rates' ? 'Refreshing…' : 'Refresh now'}</button>}
       >
         <p className="text-[13.5px] muted">If a conversion looks wrong, refresh the rates and reopen the page. Press <kbd className="badge badge-plain">?</kbd> anywhere to see keyboard shortcuts.</p>
       </Panel>
 
-      <details className="panel">
-        <summary className="px-5 py-4 cursor-pointer select-none section-title">Advanced: live price lookups</summary>
-        <div className="px-5 pb-5 space-y-6" style={{ borderTop: '1px solid var(--color-border)' }}>
-          <p className="text-[13.5px] muted pt-4">Ticker mappings for fetching market prices. Your balances are entered by hand, so most people can leave these alone.</p>
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <MapEditor key={`y${resetKey}`} title="Yahoo Finance symbols" keyLabel="Holding name" valueLabel="Symbol" entries={draft.yahoo_finance_symbols} onChange={m => set('yahoo_finance_symbols', m)} />
-            <MapEditor key={`c${resetKey}`} title="CoinGecko IDs" keyLabel="Coin" valueLabel="CoinGecko ID" entries={draft.coingecko_ids} onChange={m => set('coingecko_ids', m)} />
-          </div>
-          <button className="btn btn-sm btn-secondary" onClick={() => refresh('prices')} disabled={busy !== null}><Icon name="refresh" size={15} /> {busy === 'prices' ? 'Refreshing…' : 'Refresh market prices'}</button>
+      <Panel
+        title="App updates"
+        sub={update ? `You have version ${update.current}.` : undefined}
+        actions={<button className="btn btn-sm btn-secondary" onClick={checkNow} disabled={busy !== null}><Icon name="refresh" size={15} /> {busy === 'update' ? 'Checking…' : 'Check now'}</button>}
+      >
+        <div className="flex items-center gap-3">
+          <Switch checked={draft.check_updates} onChange={v => set('check_updates', v)} label="Tell me when there’s a new version" />
+          <span className="text-[14px]">Tell me when there’s a new version</span>
         </div>
-      </details>
+        <p className="form-hint mt-2">Asks GitHub for the latest version number when the app is open. Nothing about you or your accounts is sent.</p>
+        {update?.available && <p className="mt-3 text-[14px]">Version {update.latest} is available. <a className="link-btn" href={update.url} target="_blank" rel="noreferrer">Get the update</a></p>}
+        {update?.checked && !update.available && <p className="mt-3 text-[14px] muted">{update.error ? 'Couldn’t reach GitHub. Check your connection and try again.' : 'You have the latest version.'}</p>}
+      </Panel>
 
       {(dirty || justSaved) && (
         <div className="fixed bottom-0 inset-x-0 z-30" style={{ background: 'var(--color-surface)', borderTop: '1px solid var(--color-border-2)', boxShadow: '0 -4px 16px rgba(20,27,36,0.06)' }}>
@@ -262,7 +296,7 @@ export default function SettingsPage() {
             </p>
             {dirty && (
               <div className="flex gap-2">
-                <button className="btn btn-secondary" onClick={() => { setDraft(saved); setResetKey(k => k + 1); }} disabled={busy === 'save'}>Discard</button>
+                <button className="btn btn-secondary" onClick={() => setDraft(saved)} disabled={busy === 'save'}>Discard</button>
                 <button className="btn btn-primary" onClick={save} disabled={busy === 'save'}>{busy === 'save' ? 'Saving…' : 'Save changes'}</button>
               </div>
             )}
@@ -281,37 +315,17 @@ export default function SettingsPage() {
           catch (err: any) { setRestoreError(err?.message ?? 'The backup couldn’t be restored.'); setRestoreFile(null); }
         }}
       />
-    </div>
-  );
-}
-
-function MapEditor({ title, keyLabel, valueLabel, entries, onChange }: {
-  title: string; keyLabel: string; valueLabel: string; entries: Record<string, string>; onChange: (m: Record<string, string>) => void;
-}) {
-  const [rows, setRows] = useState<[string, string][]>(() => Object.entries(entries));
-  const commit = (next: [string, string][]) => {
-    setRows(next);
-    const obj: Record<string, string> = {};
-    next.forEach(([k, v]) => { if (k.trim()) obj[k.trim()] = v.trim(); });
-    onChange(obj);
-  };
-  return (
-    <div>
-      <div className="flex items-center justify-between mb-2">
-        <p className="fieldset-title">{title}</p>
-        <button className="btn btn-sm btn-ghost" onClick={() => setRows(r => [...r, ['', '']])}><Icon name="plus" size={15} /> Add</button>
-      </div>
-      {rows.length === 0 ? <p className="text-[13px] faint">None set.</p> : (
-        <div className="space-y-2">
-          {rows.map(([k, v], i) => (
-            <div key={i} className="grid grid-cols-[1fr_1fr_32px] gap-2 items-center">
-              <input aria-label={keyLabel} className="form-input" value={k} placeholder={keyLabel} onChange={e => commit(rows.map((r, j) => j === i ? [e.target.value, r[1]] : r))} />
-              <input aria-label={valueLabel} className="form-input" value={v} placeholder={valueLabel} onChange={e => commit(rows.map((r, j) => j === i ? [r[0], e.target.value] : r))} />
-              <button className="icon-btn danger" aria-label={`Remove ${k || 'row'}`} onClick={() => commit(rows.filter((_, j) => j !== i))}><Icon name="close" /></button>
-            </div>
-          ))}
-        </div>
-      )}
+      <ConfirmDialog
+        open={!!restoreAuto}
+        title="Go back to this copy?"
+        body={<>The accounts, debts, life events and settings in this profile will go back to how they were on {restoreAuto ? longDate(restoreAuto.made_at.slice(0, 10)) : ''}. What you have now is saved to this list first, so you can undo it.</>}
+        confirmLabel="Restore this copy"
+        onCancel={() => setRestoreAuto(null)}
+        onConfirm={async () => {
+          try { await restoreAutomaticBackup(restoreAuto.id); window.location.assign('/'); }
+          catch { setRestoreError('That copy couldn’t be restored.'); setRestoreAuto(null); }
+        }}
+      />
     </div>
   );
 }

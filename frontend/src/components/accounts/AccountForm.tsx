@@ -5,7 +5,7 @@ import { Icon, Switch } from '../ui';
 import { createAccount, updateAccount } from '../../api/client';
 import {
   TYPE_LABELS, TYPE_GROUPS, FREQ_OPTIONS, CURRENCIES, MATCH_TYPES, WORKPLACE_PLANS, HIGH_GROWTH_PCT,
-  typeLabel, taxBucket, taxNote, TAX_LABELS, employeeContribution, employerMatch, checkLimits, LIMIT_YEAR, LIMIT_GROUPS,
+  typeLabel, taxBucket, taxNote, TAX_LABELS, employeeContribution, employerMatch, checkLimits, LIMIT_GROUPS,
 } from '../../lib/accountTypes';
 import { money, todayIso, currencySymbol, convert } from '../../lib/format';
 
@@ -288,8 +288,8 @@ export function AccountFormDialog({ open, account, ctx, onClose, onSaved }: {
           <div key={l.id} className="callout callout-warn flex items-start gap-2">
             <span className="mt-0.5"><Icon name="alert" size={16} /></span>
             <p>
-              {l.label} would be <strong>{money(l.total, l.currency)}</strong> a year, over the {LIMIT_YEAR} limit of {money(l.limit, l.currency)}
-              {l.accounts.length > 1 ? <> across {l.accounts.join(', ')}</> : null}. Anything above the limit can’t go in tax-advantaged.
+              {l.label} would be <strong>{money(l.total, l.currency)}</strong> a year, over the {l.year} limit of {money(l.limit, l.currency)}
+              {l.accounts.length > 1 ? <> across {l.accounts.join(', ')}</> : null}. Anything above the limit can’t go in tax-advantaged.{l.next ? ` The ${l.next.year} limit is ${money(l.next.limit, l.currency)}.` : ''}
             </p>
           </div>
         ))}

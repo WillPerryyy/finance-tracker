@@ -5,6 +5,7 @@ import { getForecast, getCombinedForecast, getSettings, updateSettings } from '.
 import { PageHeader, Panel, Loading, Icon, ProfileIncluder, useIncludedProfiles } from '../components/ui';
 import { money, currencySymbol } from '../lib/format';
 import { HIGH_GROWTH_PCT } from '../lib/accountTypes';
+import { simulate, spendablePot, LIFE_END } from '../lib/retirement';
 
 interface FixedIncome { label: string; annual: string; start_age?: number | string }
 interface Plan {
@@ -20,26 +21,8 @@ interface Plan {
 const RATES = [3, 3.5, 4, 4.5, 5, 6];
 // Rates are ordered, so they share one hue that darkens as the withdrawal rate rises.
 const RATE_SHADES: Record<number, string> = { 3: '#86b6ef', 3.5: '#5598e7', 4: '#2a78d6', 4.5: '#256abf', 5: '#184f95', 6: '#0d366b' };
-const LIFE_END = 100;
 const RMD_AGE = 73;
 const RMD_FACTOR_73 = 26.5; // IRS Uniform Lifetime Table
-
-/**
- * Pot balance in today's money, year by year from retirement, for a withdrawal of `rate`% of the
- * starting pot that rises with inflation each year (the 4% rule as Bengen defined it).
- */
-function simulate(pot: number, rate: number, realGrowth: number, retireAge: number) {
-  const draw = pot * rate / 100;
-  const out: { age: number; balance: number }[] = [{ age: retireAge, balance: pot }];
-  let bal = pot;
-  let depletedAge: number | null = null;
-  for (let age = retireAge + 1; age <= LIFE_END; age++) {
-    bal = bal * (1 + realGrowth) - draw;
-    if (bal <= 0 && depletedAge === null) depletedAge = age;
-    out.push({ age, balance: Math.max(0, bal) });
-  }
-  return { points: out, depletedAge };
-}
 
 function defaultPlan(currency: string): Plan {
   return {
@@ -100,7 +83,7 @@ export default function RetirementPage() {
   }, [forecast, birthYear, retireAge]);
   const coversAge = !!row && row.year === birthYear + retireAge;
   // Spendable savings: net worth minus the home, which isn't drawn on for income.
-  const forecastPot = row ? Math.max(0, (row.total - (row.by_tax?.property ?? 0)) / (row.deflator || 1)) : 0;
+  const forecastPot = spendablePot(row);
 
   if (!forecast || !plan) return <Loading />;
 

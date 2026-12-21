@@ -7,6 +7,8 @@ Usage:
 """
 import os
 import sys
+import threading
+import time
 
 
 def _parse_args():
@@ -26,6 +28,33 @@ def _parse_args():
     return port, data_dir
 
 
+def _exit_with_parent():
+    """
+    Stop when the desktop app that started us goes away. It normally closes us itself; this covers
+    a crash, where a leftover copy would keep the port and lock the next launch out.
+    """
+    pid = int(os.environ.get("FT_PARENT_PID") or 0)
+    if not pid:
+        return
+
+    def watch():
+        if sys.platform == "win32":
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+            if not handle:
+                return
+            kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)
+        else:
+            while os.getppid() == pid:
+                time.sleep(2)
+        os._exit(0)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def main():
     port, data_dir = _parse_args()
 
@@ -40,6 +69,8 @@ def main():
         bundle_dir = sys._MEIPASS
         if bundle_dir not in sys.path:
             sys.path.insert(0, bundle_dir)
+
+    _exit_with_parent()
 
     import uvicorn
 

@@ -1,4 +1,5 @@
 import json
+import logging
 import shutil
 import uuid
 import datetime
@@ -7,7 +8,10 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException
 
 from ..config import get_data_dir, set_data_dir, settings
+from ..services import backup_service
 from ..storage import read_json, write_json
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/profiles", tags=["profiles"])
 
@@ -32,6 +36,28 @@ def _profile_dir(pid: str) -> Path:
     if pid == "default":
         return _root()
     return _root() / "profiles" / pid
+
+
+def profile_dirs() -> list[Path]:
+    return [_profile_dir(p["id"]) for p in _read_meta().get("profiles", [])]
+
+
+def _backup_dir(pid: str) -> Path:
+    """Automatic backups live beside the data, one folder per profile."""
+    return _root() / "backups" / pid
+
+
+def active_backup_dir() -> Path:
+    return _backup_dir(_read_meta().get("active_id") or "default")
+
+
+def backup_all_profiles() -> None:
+    """Today's automatic copy of every profile that has changed. One bad profile doesn't stop the rest."""
+    for p in _read_meta().get("profiles", []):
+        try:
+            backup_service.backup_now(_profile_dir(p["id"]), _backup_dir(p["id"]))
+        except Exception as e:
+            logger.error("Automatic backup failed for %s: %s", p.get("id"), e)
 
 
 def _read_meta() -> dict:
@@ -80,7 +106,6 @@ def _seed_profile(data_dir: Path) -> None:
         "life_events.json":    {"events": []},
         "projections.json":    {"categories": [], "retirement_target": 0},
         "exchange_rates.json": {"base": "USD", "rates": {}, "updated": None},
-        "market_cache.json":   {"stocks": {}, "crypto": {}},
     }
     for filename, content in seeds.items():
         path = data_dir / filename
@@ -178,9 +203,10 @@ def delete_profile(pid: str) -> dict:
     idx = next((i for i, p in enumerate(meta.get("profiles", [])) if p["id"] == pid), None)
     if idx is None:
         raise HTTPException(404, f"Profile '{pid}' not found")
-    # Remove data directory
+    # Remove its data and automatic backups
     try:
         shutil.rmtree(_profile_dir(pid), ignore_errors=True)
+        shutil.rmtree(_backup_dir(pid), ignore_errors=True)  # deleting a profile removes its copies too
     except Exception:
         pass
     meta["profiles"].pop(idx)

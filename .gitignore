@@ -7,6 +7,8 @@ frontend/dist/
 __pycache__/
 *.pyc
 .venv/
+.venv-build/
+.pytest_cache/
 
 # Personal data: never commit
 data/

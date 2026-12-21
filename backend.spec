@@ -3,7 +3,10 @@
 PyInstaller spec for the Finance Tracker backend server.
 
 Build with:
-  python -m PyInstaller backend.spec
+  npm run build:backend
+
+That uses .venv-build, a clean environment holding only backend/requirements.txt, so nothing else
+installed on this computer ends up in the app.
 
 Output: dist/backend_server/backend_server.exe (--onedir, fast startup)
 """
@@ -29,53 +32,14 @@ for pkg in [
     "httpx",
     "httpcore",
     "certifi",
-    "aiofiles",
-    "openpyxl",
 ]:
     d, b, h = collect_all(pkg)
     datas    += d
     binaries += b
     hiddenimports += h
 
-# yfinance + deps — collect_all ensures data files (e.g. pandas timezone data) are bundled.
-# Explicitly skip numba/llvmlite: they require tbb12.dll which is rarely present on end-user
-# machines and would cause a silent crash at startup if bundled without that DLL.
-for pkg in ["yfinance", "pandas", "requests", "urllib3", "charset_normalizer"]:
-    try:
-        d, b, h = collect_all(pkg)
-        datas    += d
-        binaries += b
-        hiddenimports += h
-    except Exception as e:
-        print(f"Warning: could not collect {pkg}: {e}")
-
 # Backend modules must be explicit (they're not in site-packages)
-backend_modules = [
-    "backend",
-    "backend.main",
-    "backend.config",
-    "backend.storage",
-    "backend.api",
-    "backend.api.accounts",
-    "backend.api.projections",
-    "backend.api.alternatives",
-    "backend.api.travel",
-    "backend.api.exchange_rates",
-    "backend.api.market_data",
-    "backend.api.dashboard",
-    "backend.api.life_events",
-    "backend.api.profiles",
-    "backend.models",
-    "backend.models.account",
-    "backend.models.projection",
-    "backend.models.alternative",
-    "backend.models.travel",
-    "backend.models.enums",
-    "backend.services",
-    "backend.services.exchange_rate_service",
-    "backend.services.stock_price_service",
-    "backend.services.crypto_price_service",
-]
+backend_modules = collect_submodules("backend")
 
 hiddenimports += backend_modules + [
     # uvicorn internals that get missed
@@ -114,7 +78,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tkinter", "matplotlib", "PIL", "cv2", "scipy", "numba", "llvmlite"],
+    excludes=["tkinter", "matplotlib", "PIL", "numpy", "pandas", "pytest", "_pytest", "pluggy", "pygments", "setuptools", "pip"],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,
